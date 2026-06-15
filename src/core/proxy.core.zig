@@ -12,7 +12,7 @@
 const std = @import("std");
 const Io = std.Io;
 const net = std.Io.net;
-const types = @import("type.core.zig");
+const types = @import("types.core.zig");
 const http = @import("http.core.zig");
 const pool_mod = @import("pool.core.zig");
 
@@ -57,6 +57,8 @@ pub fn forward(
     forward_path: []const u8,
     client_w: *Io.Writer,
     client_keep_alive: bool,
+    peer_ip: []const u8,
+    client_was_tls: bool,
 ) ProxyError!ProxyResult {
     const url = TargetUrl.parse(svc.target) catch return error.UpstreamConnectFailed;
     if (url.tls) return error.TlsNotSupported;
@@ -81,7 +83,19 @@ pub fn forward(
     // One retry: a pooled connection may have been closed by the upstream
     // since we last used it. If the first write fails and it came from the
     // pool, dial fresh and try once more.
-    const result = exchange(io, alloc, upstream, url, req, client_buf, forward_path, client_w) catch |err| {
+    const result = exchange(
+        io,
+        alloc,
+        upstream,
+        url,
+        req,
+        client_buf,
+        forward_path,
+        client_w,
+        client_keep_alive,
+        peer_ip,
+        client_was_tls,
+    ) catch |err| {
         upstream.close(io);
         if (from_pool) {
             from_pool = false;
@@ -89,7 +103,19 @@ pub fn forward(
                 error.UpstreamResolveFailed => return error.UpstreamResolveFailed,
                 else => return error.UpstreamConnectFailed,
             };
-            const r2 = exchange(io, alloc, upstream, url, req, client_buf, forward_path, client_w) catch |e2| {
+            const r2 = exchange(
+                io,
+                alloc,
+                upstream,
+                url,
+                req,
+                client_buf,
+                forward_path,
+                client_w,
+                client_keep_alive,
+                peer_ip,
+                client_was_tls,
+            ) catch |e2| {
                 upstream.close(io);
                 return e2;
             };
@@ -142,9 +168,12 @@ fn exchange(
     client_buf: []const u8,
     forward_path: []const u8,
     client_w: *Io.Writer,
+    client_keep_alive: bool,
+    peer_ip: []const u8,
+    client_was_tls: bool,
 ) !Exchange {
     // Send request head + client body upstream.
-    const head = buildRequestHead(alloc, url, req, forward_path) catch
+    const head = buildRequestHead(alloc, url, req, forward_path, peer_ip, client_was_tls) catch
         return error.UpstreamWriteFailed;
     const body = client_buf[req.body_offset..];
 
@@ -170,10 +199,12 @@ fn exchange(
     const self_delimited = framing != .until_close;
     const upstream_ka = resp.upstreamKeepAlive();
     const status = resp.status;
+    // Whether the client connection can survive past this response.
+    const can_keep_client = client_keep_alive and self_delimited;
 
     // Relay the full response (head + framed body) to the client.
     var client_ok = true;
-    relay(r, client_w, resp, framing) catch {
+    relay(r, client_w, resp, framing, can_keep_client) catch {
         client_ok = false;
     };
     client_w.flush() catch {
@@ -205,13 +236,47 @@ fn readResponseHead(r: *Io.Reader) !http.Response {
     }
 }
 
-/// Relay the response head plus exactly the framed body bytes to the client.
-fn relay(r: *Io.Reader, w: *Io.Writer, resp: http.Response, framing: http.BodyFraming) !void {
-    // The buffered reader currently holds the head (and possibly some body).
-    // Write the head bytes.
-    const buffered = r.buffered();
-    try w.writeAll(buffered[0..resp.body_offset]);
-    // Consume the head from the reader so the remaining buffer is body.
+/// Rebuild the response head for the client: rewrite the status line as
+/// HTTP/1.1, drop hop-by-hop headers, force a `Connection:` header reflecting
+/// our own decision, then forward the framed body bytes.
+///
+/// `can_keep_client` is the client's keep-alive wish AND a self-delimiting
+/// response — it determines what we advertise via the Connection header.
+fn relay(
+    r: *Io.Reader,
+    w: *Io.Writer,
+    resp: http.Response,
+    framing: http.BodyFraming,
+    can_keep_client: bool,
+) !void {
+    // Status line. Always emit HTTP/1.1; preserve the upstream reason phrase
+    // if it provided one (RFC 7230 §3.1.2 allows empty).
+    if (resp.reason.len == 0) {
+        try w.print("HTTP/1.1 {d} \r\n", .{resp.status});
+    } else {
+        try w.print("HTTP/1.1 {d} {s}\r\n", .{ resp.status, resp.reason });
+    }
+
+    // Headers — strip hop-by-hop. Keep Transfer-Encoding only when the body
+    // is being forwarded as chunked frames (else the client can't parse it).
+    for (resp.headers[0..resp.header_count]) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "connection")) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "keep-alive")) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "proxy-authenticate")) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "proxy-authorization")) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "te")) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "trailers")) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "upgrade")) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) {
+            if (framing != .chunked) continue;
+        }
+        try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+    }
+
+    // Our decision wins over whatever upstream said.
+    try w.print("Connection: {s}\r\n\r\n", .{if (can_keep_client) "keep-alive" else "close"});
+
+    // Drop the original head bytes; the body still sits in the reader buffer.
     r.toss(resp.body_offset);
 
     switch (framing) {
@@ -241,9 +306,13 @@ fn relayN(r: *Io.Reader, w: *Io.Writer, n: usize) !void {
 /// Relay a chunked body verbatim (including chunk framing) until the
 /// terminating zero-length chunk.
 fn relayChunked(r: *Io.Reader, w: *Io.Writer) !void {
+    // Stack-local line buffer — was a module-level `var line_buf` which made
+    // chunk-line parsing race across concurrent connections under multi-worker
+    // load. Allocating per-call is the cheapest fix and stays zero-heap.
+    var line_buf: [8192]u8 = undefined;
     while (true) {
         // Read a chunk-size line.
-        const line = readLine(r) catch return;
+        const line = readLine(r, &line_buf) catch return;
         try w.writeAll(line);
         try w.writeAll("\r\n");
 
@@ -254,7 +323,7 @@ fn relayChunked(r: *Io.Reader, w: *Io.Writer) !void {
 
         if (size == 0) {
             // Last chunk — relay trailing CRLF (and any trailers) then stop.
-            const trailer = readLine(r) catch "";
+            const trailer = readLine(r, &line_buf) catch "";
             try w.writeAll(trailer);
             try w.writeAll("\r\n");
             return;
@@ -262,17 +331,16 @@ fn relayChunked(r: *Io.Reader, w: *Io.Writer) !void {
 
         // Relay the chunk data + its trailing CRLF.
         try relayN(r, w, size);
-        const crlf = readLine(r) catch "";
+        const crlf = readLine(r, &line_buf) catch "";
         try w.writeAll(crlf);
         try w.writeAll("\r\n");
     }
 }
 
 /// Read a single CRLF-terminated line (without the CRLF) from the reader.
-/// Returns a slice of a static buffer (valid until the next call to readLine).
-var line_buf: [8192]u8 = undefined;
-
-fn readLine(r: *Io.Reader) ![]const u8 {
+/// The returned slice borrows from `line_buf`; reusing the same buffer for
+/// the next call invalidates the previous return value.
+fn readLine(r: *Io.Reader, line_buf: []u8) ![]const u8 {
     while (std.mem.indexOfScalar(u8, r.buffered(), '\n') == null) {
         try r.fillMore();
     }
@@ -280,7 +348,7 @@ fn readLine(r: *Io.Reader) ![]const u8 {
     const nl = std.mem.indexOfScalar(u8, buf, '\n').?;
     var line_len = nl;
     if (line_len > 0 and buf[line_len - 1] == '\r') line_len -= 1;
-    // Copy into static buffer before tossing (toss invalidates the reader slice).
+    // Copy into caller-provided buffer before tossing (toss invalidates the reader slice).
     const copy_len = @min(line_len, line_buf.len);
     @memcpy(line_buf[0..copy_len], buf[0..copy_len]);
     r.toss(nl + 1);
@@ -306,11 +374,18 @@ fn connectUpstream(io: Io, url: TargetUrl) !net.Stream {
 /// - Replaces the request target with `forward_path`.
 /// - Rewrites the Host header to the upstream host.
 /// - Drops hop-by-hop headers; sends Connection: keep-alive for pooling.
+/// - Appends `peer_ip` to X-Forwarded-For (creating it if absent) so upstream
+///   can see the original client through any chain of proxies.
+/// - Sets X-Forwarded-Proto from the client's actual transport, falling back
+///   to whatever the request already carried (so chained proxies don't lose
+///   the original scheme).
 fn buildRequestHead(
     alloc: std.mem.Allocator,
     url: TargetUrl,
     req: *const http.Request,
     forward_path: []const u8,
+    peer_ip: []const u8,
+    client_was_tls: bool,
 ) ![]const u8 {
     var aw = std.Io.Writer.Allocating.init(alloc);
     const w = &aw.writer;
@@ -323,10 +398,36 @@ fn buildRequestHead(
         try w.print("Host: {s}:{d}\r\n", .{ url.host, url.port });
     }
 
+    var saw_xff = false;
+    var saw_xfp = false;
     for (req.headers[0..req.header_count]) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "host")) continue;
         if (isHopByHop(h.name)) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "x-forwarded-for")) {
+            // Append peer to the existing chain — never replace, never drop.
+            try w.print("X-Forwarded-For: {s}, {s}\r\n", .{ h.value, peer_ip });
+            saw_xff = true;
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(h.name, "x-forwarded-proto")) {
+            // A trusted proxy in front of us already set this from the actual
+            // client connection — preserve it untouched. Untrusted clients
+            // are filtered upstream of this point (engine.clientIp logic).
+            try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+            saw_xfp = true;
+            continue;
+        }
         try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+    }
+
+    if (!saw_xff) {
+        try w.print("X-Forwarded-For: {s}\r\n", .{peer_ip});
+    }
+    if (!saw_xfp) {
+        try w.print(
+            "X-Forwarded-Proto: {s}\r\n",
+            .{if (client_was_tls) "https" else "http"},
+        );
     }
 
     try w.writeAll("X-Forwarded-By: sentrygate\r\n");

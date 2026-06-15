@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const Io = std.Io;
-const types = @import("../core/type.core.zig");
+const types = @import("../core/types.core.zig");
 
 pub const RequestStatus = types.RequestStatus;
 
@@ -297,7 +297,7 @@ test "serialize produces valid ndjson" {
         .path = "/api/v1/trade",
         .service = "api",
         .user_agent = "curl/8.6.0",
-        .status = .SUCCESS,
+        .status = .success,
         .http_status = 200,
         .latency_us = 312,
         .timestamp_s = 1749254400,
@@ -317,7 +317,7 @@ test "blocked status label" {
         .method = "GET",
         .path = "/api/health",
         .service = "api",
-        .status = .BLOCKED,
+        .status = .blocked,
         .http_status = 429,
         .latency_us = 12,
         .timestamp_s = 1749254400,

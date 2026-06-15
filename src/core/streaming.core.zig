@@ -14,7 +14,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = std.Io.net;
 const http = @import("http.core.zig");
-const types = @import("type.core.zig");
+const types = @import("types.core.zig");
 const pool_mod = @import("pool.core.zig");
 
 const ServiceConfig = types.ServiceConfig;

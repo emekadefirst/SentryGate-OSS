@@ -17,20 +17,20 @@
 const std = @import("std");
 const Io = std.Io;
 const net = std.Io.net;
-const types = @import("type.core.zig");
+const types = @import("types.core.zig");
 const http = @import("http.core.zig");
 const proxy = @import("proxy.core.zig");
 const pool_mod = @import("pool.core.zig");
 const router_mod = @import("router.core.zig");
 const status_mod = @import("status.core.zig");
 const admin_mod = @import("admin.core.zig");
-const auth = @import("../middlewares/auth.middlewares.zig");
-const ratelimit = @import("../middlewares/rlimit.middlwares.zig");
-const logger_mod = @import("../middlewares/logger.middlewares.zig");
-const bodyguard = @import("../middlewares/bodyguard.middlewares.zig");
+const auth = @import("../middleware/auth.middlewares.zig");
+const ratelimit = @import("../middleware/rlimit.middlewares.zig");
+const logger_mod = @import("../middleware/logger.middlewares.zig");
+const bodyguard = @import("../middleware/bodyguard.middlewares.zig");
 const signals = @import("signals.core.zig");
 const streaming = @import("streaming.core.zig");
-const ipacl = @import("../middlewares/ipacl.middlewares.zig");
+const ipacl = @import("../middleware/ipacl.middlewares.zig");
 const tlsopt = @import("tlsopt.core.zig");
 /// The TLS implementation (real OpenSSL-backed when `-Dtls=true`, else a stub).
 const tls = tlsopt.impl;
@@ -158,7 +158,7 @@ pub const Engine = struct {
         var sw = stream.writer(self.io, &w_buf);
         const w = &sw.interface;
 
-        self.serveLoop(r, w, peer_ip, ring_hint);
+        self.serveLoop(r, w, peer_ip, false, ring_hint);
     }
 
     /// TLS connection: perform the handshake, then serve over the SSL stream.
@@ -193,11 +193,18 @@ pub const Engine = struct {
         var sw = conn.writer(&w_buf);
         const w = &sw.interface;
 
-        self.serveLoop(r, w, peer_ip, ring_hint);
+        self.serveLoop(r, w, peer_ip, true, ring_hint);
     }
 
     /// The keepalive request loop, working over any Io.Reader/Io.Writer pair.
-    fn serveLoop(self: *Engine, r: *Io.Reader, w: *Io.Writer, peer_ip: []const u8, ring_hint: usize) void {
+    fn serveLoop(
+        self: *Engine,
+        r: *Io.Reader,
+        w: *Io.Writer,
+        peer_ip: []const u8,
+        client_was_tls: bool,
+        ring_hint: usize,
+    ) void {
         var served: usize = 0;
         loop: while (served < MAX_KEEPALIVE_REQUESTS) : (served += 1) {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -265,7 +272,7 @@ pub const Engine = struct {
                 }
             }
 
-            const keep_alive = self.dispatch(a, &req, buf[0..total], r, w, peer_ip, ring_hint);
+            const keep_alive = self.dispatch(a, &req, buf[0..total], r, w, peer_ip, client_was_tls, ring_hint);
             if (!keep_alive) return;
             continue :loop;
         }
@@ -279,6 +286,7 @@ pub const Engine = struct {
         client_r: *Io.Reader,
         w: *Io.Writer,
         peer_ip: []const u8,
+        client_was_tls: bool,
         ring_hint: usize,
     ) bool {
         const start_us = Clock.nowUs(self.io);
@@ -296,7 +304,7 @@ pub const Engine = struct {
                 req,
                 path,
                 w,
-                self.cfg.auth.admin_token,
+                self.cfg.admin.token,
                 client_ip,
                 self.admin_cidrs,
             );
@@ -307,12 +315,12 @@ pub const Engine = struct {
         if (status_mod.isStatusPath(path)) {
             if (!self.isMonitoringAllowed(client_ip)) {
                 self.sendError(w, 403, "Forbidden", client_ka);
-                self.finishLog(req, client_ip, "status", .BLOCKED, 403, start_us, ring_hint);
+                self.finishLog(req, client_ip, "status", .blocked, 403, start_us, ring_hint);
                 self.stats.incBlocked();
                 return client_ka;
             }
             self.serveStatus(w, client_ka);
-            self.finishLog(req, client_ip, "status", .SUCCESS, 200, start_us, ring_hint);
+            self.finishLog(req, client_ip, "status", .success, 200, start_us, ring_hint);
             self.stats.incSuccess();
             return client_ka;
         }
@@ -321,12 +329,12 @@ pub const Engine = struct {
         if (status_mod.isMetricsPath(path)) {
             if (!self.isMonitoringAllowed(client_ip)) {
                 self.sendError(w, 403, "Forbidden", client_ka);
-                self.finishLog(req, client_ip, "metrics", .BLOCKED, 403, start_us, ring_hint);
+                self.finishLog(req, client_ip, "metrics", .blocked, 403, start_us, ring_hint);
                 self.stats.incBlocked();
                 return client_ka;
             }
             self.serveMetrics(w, client_ka);
-            self.finishLog(req, client_ip, "metrics", .SUCCESS, 200, start_us, ring_hint);
+            self.finishLog(req, client_ip, "metrics", .success, 200, start_us, ring_hint);
             self.stats.incSuccess();
             return client_ka;
         }
@@ -334,7 +342,7 @@ pub const Engine = struct {
         // ── Route match ────────────────────────────────────────────────────
         const m = self.router.match(req.target) orelse {
             self.sendError(w, 404, "Not Found", client_ka);
-            self.finishLog(req, client_ip, "-", .FAILED, 404, start_us, ring_hint);
+            self.finishLog(req, client_ip, "-", .failed, 404, start_us, ring_hint);
             self.stats.incFailed();
             return client_ka;
         };
@@ -344,18 +352,18 @@ pub const Engine = struct {
         if (svc.max_body_bytes > 0) {
             bodyguard.checkContentLength(req.contentLength(), svc.max_body_bytes) catch {
                 self.sendError(w, 413, "Request Entity Too Large", client_ka);
-                self.finishLog(req, client_ip, svc.name, .BLOCKED, 413, start_us, ring_hint);
+                self.finishLog(req, client_ip, svc.name, .blocked, 413, start_us, ring_hint);
                 self.stats.incBlocked();
                 return client_ka;
             };
         }
 
         // ── Rate limit ───────────────────────────────────────────────────
-        if (self.cfg.base.default_rate_limit or self.cfg.base.custom_rate_limit) {
+        if (self.cfg.base.rate_limit_mode != .disabled) {
             if (self.limiter.isSpamming(client_ip, svc.rate_limit, svc.name)) {
                 const retry = self.limiter.retryAfterSeconds(client_ip, svc.name);
                 self.sendRateLimited(w, retry, svc.rate_limit, client_ka);
-                self.finishLog(req, client_ip, svc.name, .BLOCKED, 429, start_us, ring_hint);
+                self.finishLog(req, client_ip, svc.name, .blocked, 429, start_us, ring_hint);
                 self.stats.incBlocked();
                 return client_ka;
             }
@@ -365,7 +373,7 @@ pub const Engine = struct {
         if (svc.auth_required) {
             auth.validateBearer(.{ .secret = self.cfg.auth.secret }, req.header("authorization"), Clock.nowS(self.io)) catch {
                 self.sendUnauthorized(w, client_ka);
-                self.finishLog(req, client_ip, svc.name, .BLOCKED, 401, start_us, ring_hint);
+                self.finishLog(req, client_ip, svc.name, .blocked, 401, start_us, ring_hint);
                 self.stats.incBlocked();
                 return client_ka;
             };
@@ -379,12 +387,14 @@ pub const Engine = struct {
         if (protocol == .websocket) {
             const upstream = streaming.dialUpstream(self.io, svc) catch {
                 self.sendError(w, 502, "Bad Gateway", false);
-                self.finishLog(req, client_ip, svc.name, .FAILED, 502, start_us, ring_hint);
+                self.finishLog(req, client_ip, svc.name, .failed, 502, start_us, ring_hint);
                 self.stats.incFailed();
                 return false;
             };
             self.stats.streamOpened();
-            self.finishLog(req, client_ip, svc.name, .FORWARDED, 101, start_us, ring_hint);
+            // The .forwarded "open" log was removed: the terminal log after
+            // the tunnel closes is the single source of truth for a WebSocket
+            // request, matching plain HTTP requests' one-log-per-request rule.
 
             const status_code = streaming.proxyWebSocket(
                 self.io,
@@ -398,21 +408,33 @@ pub const Engine = struct {
             ) catch 502;
 
             self.stats.streamClosed();
-            const ws_status: RequestStatus = if (status_code == 101) .SUCCESS else .FAILED;
+            const ws_status: RequestStatus = if (status_code == 101) .success else .failed;
             self.finishLog(req, client_ip, svc.name, ws_status, status_code, start_us, ring_hint);
-            if (ws_status == .SUCCESS) self.stats.incSuccess() else self.stats.incFailed();
+            if (ws_status == .success) self.stats.incSuccess() else self.stats.incFailed();
             return false;
         }
 
         // ── Regular HTTP / SSE proxy ──────────────────────────────────────
-        const result = proxy.forward(self.io, a, self.pool, svc, req, raw, forward_path, w, client_ka) catch |err| {
+        const result = proxy.forward(
+            self.io,
+            a,
+            self.pool,
+            svc,
+            req,
+            raw,
+            forward_path,
+            w,
+            client_ka,
+            peer_ip,
+            client_was_tls,
+        ) catch |err| {
             const code: u16 = switch (err) {
                 error.TlsNotSupported => 501,
                 error.UpstreamResolveFailed, error.UpstreamConnectFailed => 502,
                 error.UpstreamReadFailed, error.UpstreamWriteFailed => 502,
             };
             self.sendError(w, code, statusText(code), client_ka);
-            self.finishLog(req, client_ip, svc.name, .FAILED, code, start_us, ring_hint);
+            self.finishLog(req, client_ip, svc.name, .failed, code, start_us, ring_hint);
             self.stats.incFailed();
             return client_ka;
         };
@@ -425,11 +447,11 @@ pub const Engine = struct {
         }
 
         const log_status: RequestStatus = if (result.status >= 200 and result.status < 400)
-            .SUCCESS
+            .success
         else
-            .FAILED;
+            .failed;
         self.finishLog(req, client_ip, svc.name, log_status, result.status, start_us, ring_hint);
-        if (log_status == .SUCCESS) self.stats.incSuccess() else self.stats.incFailed();
+        if (log_status == .success) self.stats.incSuccess() else self.stats.incFailed();
 
         return result.client_keep_alive;
     }

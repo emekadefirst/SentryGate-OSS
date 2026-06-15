@@ -179,6 +179,9 @@ pub const BodyFraming = union(enum) {
 pub const Response = struct {
     version: []const u8,
     status: u16,
+    /// Reason phrase from the status line (may be empty per RFC 7230 §3.1.2).
+    /// Borrowed from the source buffer like the other slices on this struct.
+    reason: []const u8 = "",
     headers: [MAX_HEADERS]Header = undefined,
     header_count: usize = 0,
     /// Offset in the source buffer where the body begins.
@@ -274,12 +277,15 @@ fn parseStatusLine(line: []const u8) ParseError!Response {
     var it = std.mem.splitScalar(u8, line, ' ');
     const version = it.next() orelse return error.MalformedRequestLine;
     const code_str = it.next() orelse return error.MalformedRequestLine;
-    // The reason phrase (rest of line) is optional and ignored.
+    // The reason phrase is the rest of the line. RFC 7230 §3.1.2 allows it
+    // to be empty; we capture it verbatim so the proxy can echo it back to
+    // the client when rebuilding the response head.
+    const reason = it.rest();
 
     if (!std.mem.startsWith(u8, version, "HTTP/")) return error.MalformedRequestLine;
     const status = std.fmt.parseInt(u16, code_str, 10) catch return error.MalformedRequestLine;
 
-    return .{ .version = version, .status = status };
+    return .{ .version = version, .status = status, .reason = reason };
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────

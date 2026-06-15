@@ -12,10 +12,11 @@
 //! break startup. Malformed syntax produces a clear error.
 
 const std = @import("std");
-const types = @import("../core/type.core.zig");
+const types = @import("../core/types.core.zig");
 
 const GatewayConfig = types.GatewayConfig;
 const ServiceConfig = types.ServiceConfig;
+const RateLimitMode = types.RateLimitMode;
 
 pub const LoadError = error{
     FileTooLarge,
@@ -129,10 +130,8 @@ fn applyKey(
     if (std.mem.eql(u8, section, "base")) {
         if (std.mem.eql(u8, key, "logging")) {
             cfg.base.logging = try asBool(value);
-        } else if (std.mem.eql(u8, key, "default_rate_limit")) {
-            cfg.base.default_rate_limit = try asBool(value);
-        } else if (std.mem.eql(u8, key, "custom_rate_limit")) {
-            cfg.base.custom_rate_limit = try asBool(value);
+        } else if (std.mem.eql(u8, key, "rate_limit_mode")) {
+            cfg.base.rate_limit_mode = try asRateLimitMode(value);
         }
     } else if (std.mem.eql(u8, section, "server")) {
         if (std.mem.eql(u8, key, "port")) {
@@ -153,17 +152,17 @@ fn applyKey(
             cfg.server.backlog = @intCast(try asU32(value));
         } else if (std.mem.eql(u8, key, "trusted_proxies")) {
             cfg.server.trusted_proxies = try asString(a, value);
-        } else if (std.mem.eql(u8, key, "http_port")) {
-            cfg.server.http_port = try asU16(value);
+        } else if (std.mem.eql(u8, key, "http_redirect_port")) {
+            cfg.server.http_redirect_port = try asU16(value);
         }
     } else if (std.mem.eql(u8, section, "auth")) {
         if (std.mem.eql(u8, key, "secret")) {
             cfg.auth.secret = try asString(a, value);
-        } else if (std.mem.eql(u8, key, "admin_token")) {
-            cfg.auth.admin_token = try asString(a, value);
         }
     } else if (std.mem.eql(u8, section, "admin")) {
-        if (std.mem.eql(u8, key, "allowed_cidrs")) {
+        if (std.mem.eql(u8, key, "token")) {
+            cfg.admin.token = try asString(a, value);
+        } else if (std.mem.eql(u8, key, "allowed_cidrs")) {
             cfg.admin.allowed_cidrs = try asString(a, value);
         }
     } else if (std.mem.eql(u8, section, "monitoring")) {
@@ -194,8 +193,8 @@ fn applyServiceKey(
         svc.timeout_ms = try asU32(value);
     } else if (std.mem.eql(u8, key, "rate_limit")) {
         svc.rate_limit = try asU32(value);
-    } else if (std.mem.eql(u8, key, "rate_window_s")) {
-        svc.rate_window_s = try asU32(value);
+    } else if (std.mem.eql(u8, key, "rate_window_ms")) {
+        svc.rate_window_ms = try asU32(value);
     } else if (std.mem.eql(u8, key, "max_body_bytes")) {
         svc.max_body_bytes = @intCast(try asU32(value));
     } else if (std.mem.eql(u8, key, "max_body_size")) {
@@ -208,7 +207,7 @@ fn applyServiceKey(
             },
             else => return error.InvalidValue,
         };
-        const bodyguard = @import("../middlewares/bodyguard.middlewares.zig");
+        const bodyguard = @import("../middleware/bodyguard.middlewares.zig");
         svc.max_body_bytes = bodyguard.parseSize(size_str) orelse return error.InvalidValue;
     }
     // Unknown service keys are silently ignored.
@@ -300,6 +299,19 @@ fn asU16(v: Value) LoadError!u16 {
     };
 }
 
+/// Parse `"default" | "custom" | "disabled"` from a TOML string into the
+/// RateLimitMode enum. Anything else is a config error.
+fn asRateLimitMode(v: Value) LoadError!RateLimitMode {
+    const s = switch (v) {
+        .string => |str| str,
+        else => return error.InvalidValue,
+    };
+    if (std.mem.eql(u8, s, "default")) return .default;
+    if (std.mem.eql(u8, s, "custom")) return .custom;
+    if (std.mem.eql(u8, s, "disabled")) return .disabled;
+    return error.InvalidValue;
+}
+
 /// Strip a trailing `#` comment that is not inside a quoted string.
 fn stripComment(line: []const u8) []const u8 {
     var in_single = false;
@@ -335,7 +347,7 @@ pub const ValidationError = struct {
 ///   - at least one service must be defined
 ///   - every service must have a non-empty, parseable target URL
 ///   - auth.secret must be at least 32 bytes for HS256 (RFC 7518 §3.2)
-///   - auth.admin_token must be at least 32 chars if set
+///   - admin.token must be at least 32 chars if set
 ///   - no service target may use https:// (TLS not yet supported)
 pub fn validate(cfg: *GatewayConfig) !?[]const u8 {
     const a = cfg.arena.allocator();
@@ -359,9 +371,9 @@ pub fn validate(cfg: *GatewayConfig) !?[]const u8 {
         );
     }
 
-    // C1: admin_token minimum length enforcement
-    if (cfg.auth.admin_token.len > 0 and cfg.auth.admin_token.len < MIN_SECRET_LEN) {
-        return try a.dupe(u8, "auth.admin_token must be at least 32 characters");
+    // C1: admin token minimum length enforcement
+    if (cfg.admin.token.len > 0 and cfg.admin.token.len < MIN_SECRET_LEN) {
+        return try a.dupe(u8, "admin.token must be at least 32 characters");
     }
 
     var it = cfg.services.iterator();

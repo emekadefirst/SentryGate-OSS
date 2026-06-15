@@ -25,7 +25,7 @@
 //!     the documented CLOCK-approximation tradeoff.
 
 const std = @import("std");
-const types = @import("../core/type.core.zig");
+const types = @import("../core/types.core.zig");
 const Clock = types.Clock;
 
 /// Inline key capacity. Fits "ipv6:service" (IPv6 ~45 + ':' + service ≤ 63).
