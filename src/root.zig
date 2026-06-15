@@ -11,10 +11,12 @@ pub const loader = @import("utils/loader.utils.zig");
 pub const logger = @import("middleware/logger.middlewares.zig");
 pub const ratelimit = @import("middleware/rlimit.middlewares.zig");
 pub const bodyguard = @import("middleware/bodyguard.middlewares.zig");
+pub const ipacl = @import("middleware/ipacl.middlewares.zig");
 pub const http = @import("core/http.core.zig");
 pub const pool = @import("core/pool.core.zig");
 pub const proxy = @import("core/proxy.core.zig");
 pub const streaming = @import("core/streaming.core.zig");
+pub const status = @import("core/status.core.zig");
 
 /// This is a documentation comment to explain the `printAnotherMessage` function below.
 ///

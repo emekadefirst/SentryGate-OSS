@@ -21,7 +21,6 @@ const types = @import("types.core.zig");
 const http = @import("http.core.zig");
 const proxy = @import("proxy.core.zig");
 const pool_mod = @import("pool.core.zig");
-const router_mod = @import("router.core.zig");
 const status_mod = @import("status.core.zig");
 const admin_mod = @import("admin.core.zig");
 const auth = @import("../middleware/auth.middlewares.zig");
@@ -36,7 +35,6 @@ const tlsopt = @import("tlsopt.core.zig");
 const tls = tlsopt.impl;
 
 const GatewayConfig = types.GatewayConfig;
-const Router = router_mod.Router;
 const RequestStatus = types.RequestStatus;
 const Clock = types.Clock;
 
@@ -52,7 +50,6 @@ const MAX_CONCURRENT = 1024;
 
 pub const Engine = struct {
     cfg: *const GatewayConfig,
-    router: *const Router,
     gpa: std.mem.Allocator,
     io: Io,
     limiter: *ratelimit.RateLimiter,
@@ -340,7 +337,7 @@ pub const Engine = struct {
         }
 
         // ── Route match ────────────────────────────────────────────────────
-        const m = self.router.match(req.target) orelse {
+        const m = matchService(self.cfg, path) orelse {
             self.sendError(w, 404, "Not Found", client_ka);
             self.finishLog(req, client_ip, "-", .failed, 404, start_us, ring_hint);
             self.stats.incFailed();
@@ -644,6 +641,53 @@ fn readSome(r: *Io.Reader, dest: []u8) !usize {
 fn pathOf(target: []const u8) []const u8 {
     if (std.mem.indexOfScalar(u8, target, '?')) |q| return target[0..q];
     return target;
+}
+
+/// Result of a successful service match.
+const Match = struct {
+    service: *const types.ServiceConfig,
+    /// Path with the matched mount stripped off. Identical to the original
+    /// path when the matched service is the catch-all "root".
+    stripped_path: []const u8,
+};
+
+/// Pick the service whose mount is the longest prefix of `path`. The mount of
+/// service "root" is "/", everything else mounts at "/" ++ name. Matching
+/// requires a path-segment boundary, so "/api" and "/api/x" both match service
+/// "api" but "/apiX" does not.
+fn matchService(cfg: *const GatewayConfig, path: []const u8) ?Match {
+    var best: ?*const types.ServiceConfig = null;
+    var best_mount_len: usize = 0;
+
+    var it = cfg.services.iterator();
+    while (it.next()) |entry| {
+        const svc = entry.value_ptr;
+        const mount_len: usize = if (std.mem.eql(u8, svc.name, "root")) 1 else svc.name.len + 1;
+        if (!serviceMatches(path, svc.name)) continue;
+        if (mount_len <= best_mount_len and best != null) continue;
+        best = svc;
+        best_mount_len = mount_len;
+    }
+
+    const svc = best orelse return null;
+    const stripped: []const u8 = blk: {
+        if (std.mem.eql(u8, svc.name, "root")) break :blk path;
+        const after = path[best_mount_len..];
+        // Preserve URL semantics — never forward an empty path; "/" instead.
+        break :blk if (after.len == 0) "/" else after;
+    };
+    return .{ .service = svc, .stripped_path = stripped };
+}
+
+/// Boundary-aware prefix test. "root" matches any absolute path; named
+/// services match exact mount or any path under it.
+fn serviceMatches(path: []const u8, name: []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return false;
+    if (std.mem.eql(u8, name, "root")) return true;
+    if (path.len < name.len + 1) return false;
+    if (!std.mem.eql(u8, path[1 .. name.len + 1], name)) return false;
+    if (path.len == name.len + 1) return true; // exact match
+    return path[name.len + 1] == '/'; // segment boundary
 }
 
 fn statusText(code: u16) []const u8 {
