@@ -42,16 +42,16 @@ path = "logs/sentrygate.log"
 
 # "root" mounts at "/" and is the catch-all service.
 [services.root]
-target         = "http://localhost:9000"
+target         = "http://localhost:5500"
 strip_prefix   = false
 auth_required  = false
 timeout_ms     = 5000
 rate_limit     = 60
-max_body_size  = "10MB"
+max_body_size  = 10
 
 # "api" mounts at "/api". With strip_prefix, "/api/users" forwards as "/users".
 [services.api]
-target         = "http://localhost:9000"
+target         = "http://localhost:8000"
 strip_prefix   = true
 auth_required  = false
 timeout_ms     = 3000

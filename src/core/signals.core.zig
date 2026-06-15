@@ -15,6 +15,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const is_posix = builtin.os.tag != .windows and builtin.os.tag != .wasi;
+
 /// Global flags checked by the engine's accept loop and hot-reload logic.
 /// Written only from signal handlers (or the Windows stub), read from any
 /// thread with acquire/release semantics.
@@ -22,10 +24,17 @@ pub var shutdown_requested = std.atomic.Value(bool){ .raw = false };
 pub var reload_requested = std.atomic.Value(bool){ .raw = false };
 
 /// Install SIGHUP and SIGTERM handlers. No-op on non-POSIX platforms.
+///
+/// The POSIX implementation lives in a separate private function so its
+/// `std.posix.Sigaction` references are never analyzed on Windows builds —
+/// Zig only semantically checks functions reachable from the call graph, and
+/// `installPosix` is unreachable when `is_posix` is comptime-false.
 pub fn install() void {
-    if (comptime builtin.os.tag == .windows) return;
-    if (comptime builtin.os.tag == .wasi) return;
+    if (comptime !is_posix) return;
+    installPosix();
+}
 
+fn installPosix() void {
     // SIGTERM → graceful shutdown
     var term_action: std.posix.Sigaction = undefined;
     @memset(std.mem.asBytes(&term_action), 0);

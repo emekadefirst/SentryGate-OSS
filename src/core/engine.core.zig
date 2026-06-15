@@ -22,8 +22,6 @@ const http = @import("http.core.zig");
 const proxy = @import("proxy.core.zig");
 const pool_mod = @import("pool.core.zig");
 const status_mod = @import("status.core.zig");
-const admin_mod = @import("admin.core.zig");
-const auth = @import("../middleware/auth.middlewares.zig");
 const ratelimit = @import("../middleware/rlimit.middlewares.zig");
 const logger_mod = @import("../middleware/logger.middlewares.zig");
 const bodyguard = @import("../middleware/bodyguard.middlewares.zig");
@@ -64,6 +62,66 @@ pub const Engine = struct {
     monitoring_cidrs: []const ipacl.Ipv4Cidr = &.{},
     /// Optional TLS context. When set, accepted connections are TLS-terminated.
     ssl: ?tls.SslContext = null,
+
+    /// Construct an Engine, allocating its long-lived sub-systems (stats,
+    /// connection pool, rate limiter, NDJSON logger) on `gpa`. The returned
+    /// Engine borrows `cfg` — caller must keep it alive until `deinit`.
+    ///
+    /// Phase 1 OSS: trusted-proxy / admin / monitoring CIDR lists are left
+    /// empty (the engine treats them as "trust no proxy" / "allow monitoring
+    /// from anywhere"). TLS context is constructed only when both
+    /// `-Dtls=true` and `[server] ssl_enabled` are set.
+    pub fn init(io: Io, gpa: std.mem.Allocator, cfg: *const GatewayConfig) !Engine {
+        var ssl = try maybeInitTls(cfg);
+        errdefer if (ssl) |*s| s.deinit();
+
+        const stats = try gpa.create(status_mod.Stats);
+        errdefer gpa.destroy(stats);
+        stats.* = status_mod.Stats.init(io);
+
+        const conn_pool = try gpa.create(pool_mod.ConnectionPool);
+        errdefer gpa.destroy(conn_pool);
+        conn_pool.* = pool_mod.ConnectionPool.init(io, gpa, .{});
+        errdefer conn_pool.deinit();
+
+        const limiter = try gpa.create(ratelimit.RateLimiter);
+        errdefer gpa.destroy(limiter);
+        limiter.* = ratelimit.RateLimiter.init(io, gpa, .{});
+        errdefer limiter.deinit();
+
+        const logger = try gpa.create(logger_mod.Logger);
+        errdefer gpa.destroy(logger);
+        logger.* = try logger_mod.Logger.init(io, gpa, .{
+            .enabled = cfg.base.logging,
+            .path = if (cfg.logging.path.len == 0) null else cfg.logging.path,
+            .ring_count = 1,
+        });
+        errdefer logger.deinit();
+        logger.open();
+
+        return .{
+            .cfg = cfg,
+            .gpa = gpa,
+            .io = io,
+            .limiter = limiter,
+            .logger = logger,
+            .stats = stats,
+            .pool = conn_pool,
+            .ssl = ssl,
+        };
+    }
+
+    /// Tear down everything `init` created. Safe to call only once.
+    pub fn deinit(self: *Engine) void {
+        self.logger.deinit();
+        self.gpa.destroy(self.logger);
+        self.limiter.deinit();
+        self.gpa.destroy(self.limiter);
+        self.pool.deinit();
+        self.gpa.destroy(self.pool);
+        self.gpa.destroy(self.stats);
+        if (self.ssl) |*ctx| ctx.deinit();
+    }
 
     pub fn run(self: *Engine) !void {
         var addr = net.IpAddress.parseIp4("0.0.0.0", self.cfg.server.port) catch
@@ -295,17 +353,15 @@ pub const Engine = struct {
         const client_ip = clientIp(req, self.trusted_proxy_cidrs, peer_ip);
         const client_ka = req.keepAlive();
 
-        // ── /sentry-admin/* (authenticated) ───────────────────────────────
-        if (admin_mod.isAdminPath(path)) {
-            _ = admin_mod.handle(
-                req,
-                path,
-                w,
-                self.cfg.admin.token,
-                client_ip,
-                self.admin_cidrs,
-            );
-            return false; // admin always closes connection
+        // ── /sentry-admin/* (STUB — Phase 3) ──────────────────────────────
+        // Real admin API arrives in Phase 3 (admin.core.zig). For now every
+        // admin request returns 403 Forbidden so the path is never silently
+        // available without authentication.
+        if (std.mem.startsWith(u8, path, "/sentry-admin")) {
+            self.sendError(w, 403, "Forbidden", false);
+            self.finishLog(req, client_ip, "admin", .blocked, 403, start_us, ring_hint);
+            self.stats.incBlocked();
+            return false;
         }
 
         // ── /sentry-status (JSON) ─────────────────────────────────────────
@@ -366,14 +422,15 @@ pub const Engine = struct {
             }
         }
 
-        // ── Auth ───────────────────────────────────────────────────────────
+        // ── Auth (STUB — Phase 2) ─────────────────────────────────────────
+        // Real JWT validation arrives in Phase 2 (auth.middlewares.zig). Until
+        // then, services with auth_required=true reject every request — better
+        // than accidentally forwarding unauthenticated traffic.
         if (svc.auth_required) {
-            auth.validateBearer(.{ .secret = self.cfg.auth.secret }, req.header("authorization"), Clock.nowS(self.io)) catch {
-                self.sendUnauthorized(w, client_ka);
-                self.finishLog(req, client_ip, svc.name, .blocked, 401, start_us, ring_hint);
-                self.stats.incBlocked();
-                return client_ka;
-            };
+            self.sendUnauthorized(w, client_ka);
+            self.finishLog(req, client_ip, svc.name, .blocked, 401, start_us, ring_hint);
+            self.stats.incBlocked();
+            return client_ka;
         }
 
         const forward_path = if (svc.strip_prefix) m.stripped_path else path;
@@ -699,6 +756,44 @@ fn statusText(code: u16) []const u8 {
         502 => "Bad Gateway",
         else => "Error",
     };
+}
+
+/// Construct the TLS server context if `[server] ssl_enabled` is set in the
+/// config. Returns null when TLS is not requested. Returns an error when TLS
+/// is requested but the binary was built without `-Dtls=true`, or when
+/// cert/key paths are missing.
+///
+/// The actual `tls.SslContext.init` reference is wrapped in `if (comptime
+/// tlsopt.enabled)` — when the flag is off the body is dead code, so the
+/// inert stub from `tlsopt.core.zig`'s else branch (which has no `init`
+/// method) is never type-checked against the real call site.
+fn maybeInitTls(cfg: *const GatewayConfig) !?tls.SslContext {
+    if (!cfg.server.ssl_enabled) return null;
+
+    if (comptime tlsopt.enabled) {
+        const cert = cfg.server.cert_path orelse {
+            std.debug.print(
+                "[sentrygate] ssl_enabled=true but [server] cert_path is not set\n",
+                .{},
+            );
+            return error.TlsCertPathRequired;
+        };
+        const key = cfg.server.key_path orelse {
+            std.debug.print(
+                "[sentrygate] ssl_enabled=true but [server] key_path is not set\n",
+                .{},
+            );
+            return error.TlsKeyPathRequired;
+        };
+        return try tls.SslContext.init(.{ .cert_path = cert, .key_path = key });
+    }
+
+    std.debug.print(
+        "[sentrygate] ssl_enabled=true but binary was built without -Dtls=true. " ++
+            "Either rebuild with `zig build -Dtls=true` or set ssl_enabled=false in your config.\n",
+        .{},
+    );
+    return error.TlsNotCompiledIn;
 }
 
 test "pathOf strips query" {

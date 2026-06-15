@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+
+env:
+  ZIG_VERSION: "0.16.0"
+
+jobs:
+  fmt:
+    name: Format check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Check formatting
+        # Cover everything: source, build.zig, tests, and any future top-level Zig files.
+        run: zig fmt --check .
+
+  test:
+    name: Test (native)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Run tests
+        run: zig build test --summary all
+
+  smoke:
+    name: Smoke test (native)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build
+        run: zig build --summary all
+
+      - name: Start gateway and probe /sentry-status
+        # Real binary, real listener, real HTTP request. Catches startup
+        # panics that unit tests miss.
+        run: |
+          set -e
+          cp example/sentrygate.toml sentrygate.toml
+          ./zig-out/bin/SentryGate &
+          SG_PID=$!
+          # Give the listener a moment to bind.
+          sleep 1
+          STATUS=$(curl -fsS -o /tmp/sentry-status.json -w "%{http_code}" http://localhost:8080/sentry-status)
+          echo "GET /sentry-status -> $STATUS"
+          cat /tmp/sentry-status.json
+          kill "$SG_PID" || true
+          wait "$SG_PID" 2>/dev/null || true
+          test "$STATUS" = "200"
+
+  cross-check:
+    name: Cross-compile check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    needs: test
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-linux-musl
+          - aarch64-linux-musl
+          - x86_64-macos
+          - aarch64-macos
+          - x86_64-windows
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cross-compile ${{ matrix.target }}
+        run: |
+          zig build \
+            -Dtarget=${{ matrix.target }} \
+            -Doptimize=ReleaseFast \
+            --summary all

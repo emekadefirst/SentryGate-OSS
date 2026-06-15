@@ -16,6 +16,21 @@ pub fn build(b: *std.Build) void {
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
+
+    // Strip debug symbols. Defaults to "use the optimize-mode default" when
+    // not explicitly set; release pipelines pass `-Dstrip=true` to keep the
+    // shipped binary small (~3 MB target).
+    const strip = b.option(bool, "strip", "Strip debug symbols (release default: true)");
+
+    // Build-time feature flags. tlsopt.core.zig reads `tls` to decide whether
+    // to import the real OpenSSL backend or the inert stub. Wired into both
+    // the executable's root module and the test executable below.
+    const build_opts = b.addOptions();
+    build_opts.addOption(
+        bool,
+        "tls",
+        b.option(bool, "tls", "Enable TLS via OpenSSL (default: false)") orelse false,
+    );
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
@@ -70,6 +85,7 @@ pub fn build(b: *std.Build) void {
             // definition if desireable (e.g. firmware for embedded devices).
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             // List of modules available for import in source files part of the
             // root module.
             .imports = &.{
@@ -82,6 +98,11 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+
+    // tlsopt.core.zig (pulled in transitively via engine) does
+    // `@import("build_options")`; the module needs to be visible to both the
+    // executable and the test executable that shares its root module.
+    exe.root_module.addImport("build_options", build_opts.createModule());
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
