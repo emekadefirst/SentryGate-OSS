@@ -1,0 +1,5 @@
+# Dependencies for the SentryGate TLS integration test harness.
+fastapi>=0.110
+uvicorn>=0.29
+cryptography>=42.0
+requests>=2.31

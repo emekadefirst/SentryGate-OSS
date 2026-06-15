@@ -1,0 +1,51 @@
+# SentryGate v2 — performance test configuration.
+# Rate limits are deliberately high so perf tests are not rate-limit-bottlenecked
+# unless the test explicitly sets a tight limit.
+
+[base]
+logging            = false   # disable logging I/O overhead during perf tests
+default_rate_limit = true
+custom_rate_limit  = false
+
+[server]
+port    = 8091
+name    = "SentryGate-Perf"
+backlog = 65535
+
+[auth]
+secret = "perf_secret_key_32bytes_minimum!!"
+
+[logging]
+path = ""   # stdout (but logging is disabled above)
+
+# High-capacity service — used by throughput + spike + soak tests
+[services.root]
+target        = "http://localhost:9100"
+strip_prefix  = false
+auth_required = false
+timeout_ms    = 10000
+rate_limit    = 1000000   # effectively unlimited for throughput tests
+
+# Standard API service — rate-limit tests target this
+[services.api]
+target        = "http://localhost:9100"
+strip_prefix  = true
+auth_required = false
+timeout_ms    = 5000
+rate_limit    = 200
+
+# Auth-protected service — auth benchmark
+[services.secure]
+target        = "http://localhost:9100"
+strip_prefix  = true
+auth_required = true
+timeout_ms    = 5000
+rate_limit    = 1000000
+
+# Tight rate-limit service — rate-limit stress tests
+[services.limited]
+target        = "http://localhost:9100"
+strip_prefix  = true
+auth_required = false
+timeout_ms    = 5000
+rate_limit    = 5

@@ -1,0 +1,11 @@
+[server]
+port = 8080
+name = "SPA-Test-Gate"
+
+[logging]
+path = ""
+
+[services.root]
+target       = "http://127.0.0.1:9000"
+strip_prefix = false
+rate_limit   = 1000

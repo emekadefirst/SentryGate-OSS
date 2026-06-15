@@ -1,0 +1,63 @@
+
+[base]
+logging = true
+default_rate_limit = true
+custom_rate_limit = false
+
+[server]
+port = 8080
+name = "SentryGate-Example"
+ssl_enabled = false
+# Only these CIDRs may set X-Forwarded-For. Empty = trust no proxy.
+# trusted_proxies = "10.0.0.0/8,172.16.0.0/12"
+
+# SentryAuth shared secret for JWT HS256.
+# MUST be at least 32 bytes per RFC 7518 §3.2.
+# Generate with: openssl rand -hex 32
+# In production, use environment variable interpolation: "${SENTRYGATE_JWT_SECRET}"
+[auth]
+secret = "REPLACE_ME_generate_with_openssl_rand_hex_32_xxxxxxxxxxxxxxxxx"
+# Bearer token required for /sentry-admin/* endpoints.
+# Must be at least 32 chars. Empty = admin API disabled entirely.
+# admin_token = "${SENTRYGATE_ADMIN_TOKEN}"
+
+# Admin access control.
+[admin]
+# Comma-separated CIDR allowlist for admin access. Empty = all IPs allowed.
+# allowed_cidrs = "10.0.0.0/8,192.168.0.0/16"
+
+# Monitoring endpoints access control (/sentry-status, /sentry-metrics).
+[monitoring]
+# CIDRs permitted to access monitoring. Empty = allow all (not recommended
+# for internet-facing deployments).
+# allowed_cidrs = "10.0.0.0/8,172.16.0.0/12"
+
+# Request logging (NDJSON). Empty path = stdout.
+[logging]
+path = "logs/sentrygate.log"
+
+# "root" mounts at "/" and is the catch-all service.
+[services.root]
+target         = "http://localhost:9000"
+strip_prefix   = false
+auth_required  = false
+timeout_ms     = 5000
+rate_limit     = 60
+max_body_size  = "10MB"
+
+# "api" mounts at "/api". With strip_prefix, "/api/users" forwards as "/users".
+[services.api]
+target         = "http://localhost:9000"
+strip_prefix   = true
+auth_required  = false
+timeout_ms     = 3000
+rate_limit     = 120
+max_body_size  = 10
+
+# "secure" requires a valid JWT bearer token.
+[services.secure]
+target         = "http://localhost:9000"
+strip_prefix   = true
+auth_required  = true
+rate_limit     = 5
+max_body_size  = 10
